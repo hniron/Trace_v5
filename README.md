@@ -222,3 +222,151 @@ v4 只抓了普通 load/store（LDG/STG 等），**漏掉了 CUTLASS GEMM 通过
 - 控制器队列 + 重排 + 时序约束；
 - 激励 = 统计生成器（地址/读写/大小/到达）+ 并发窗口；
 - 校准到"行命中率/bank 负载/带宽"与真实一致。
+
+---
+
+## 十二、从 trace 到 FPGA payload：精度分层与落地（L0–L3）
+
+> 本节是 §十、§十一 的"精度契约"补充：**payload 该精确到哪一层、哪一层交给建模**，避免"把 kernel 内每个 warp 的每次访存都展开"这种既不必要、也测不准的做法。
+
+### 12.1 先讲清一个事实：trace 是"HBM 之前的请求快照"，不是 HBM 事务流
+- 记录点在 **SM / 指令发射**（`inject_funcs.cu` 的 IPOINT_BEFORE），位于 **L1/L2/控制器之前**。每条都是**真实发出**的请求，但最终有没有到 HBM、合并成多大事务、以什么顺序到，由**缓存命中、合并、控制器重排、write-back** 决定。
+- 因此：**逐指令"精确" ≠ HBM 事务流**；差距主要落在 **事务粒度、缓存过滤、HBM 时序/顺序**，而**不在主导流量的地址集与字节总量**（每 token 重读 ~4.2GB 权重，远大于 L2，权重基本全 miss、确实打到 HBM）。
+- 另一个现有损失：普通记录只存**首 active lane 地址 + 每线程 size**，未存 active lane 数/实际合并事务（`inject_funcs.cu:31-41`）→ 即便不看缓存，warp 的请求 span 也只能近似重建。
+
+### 12.2 差距按维度看
+
+| 维度 | 差距 | 原因 | 对策 |
+|---|---|---|---|
+| 地址集合 / 字节总量（流式权重） | 小 | 权重流式、复用距离 > L2 | 直接采用（TMA 大 tile 最可信） |
+| 事务粒度 / 合并 | 中 | 只记首 lane、无 active lane 数 | 补 `active_lanes` / span |
+| 缓存过滤（norm/router/激活/短上下文 KV） | 大 | L1/L2 吸收 | 按类 L2-hit 校准因子过滤 |
+| HBM 顺序 / 时序 | 大 | 控制器重排 + 并发 + 写回 | 交给 FPGA 侧 bank/row 控制器建模 |
+| 写操作 | 大（时序） | 延迟合并回写 | 同上，按时序模型处理 |
+
+> 判据不是"逐条相同"，而是生成流在 **row-hit / bank 负载 / 带宽 / 延迟分布** 上与实测一致（校准闭环）。
+
+### 12.3 精度分层（逐步加，推荐从 L1 起步）
+
+| 层 | 内容 | 用途 | 结论 |
+|---|---|---|---|
+| **L0**（已有） | kernel 级总量/类型/地址集合（无时间戳） | 总量、指纹粗粒度 | 已具备 |
+| **L1（建议主线）** | per-kernel 时长 + **带时间戳且合并后的 IO 事件** + compute/`mbarrier` 里程碑 | 真实先后、间隔、TMA/LSU 构成、计算-IO 重叠 → 生成 payload 模板 | **精度够用的甜点** |
+| **L2（按需）** | 设备端**时间分箱**（每 warp×时间窗的 compute/IO 计数与地址范围） | 全 48 层/全 token 覆盖，体积可控 | 需要全量覆盖时再做 |
+| **L3（不建议）** | 逐 warp、逐指令全序 | —— | 并发无全序、指令序≠HBM 序、被扰动、不可复现、体积失控 |
+
+### 12.4 每层的"精确 vs 建模"契约
+
+| 需求 | 做法 |
+|---|---|
+| 每次访存的**真实顺序** | **宏观阶段级有序**：`prologue → mainloop 迭代 → epilogue`；跨 warp 用**并发/到达率**表达，不追条全序 |
+| 数据类型 | 精确（可到张量/类型/NVFP4/scale） |
+| 地址 | 精确抓取 + **按 FPGA 容量统计等价映射**（§11.2） |
+| 数据量 | 精确到**逻辑 IO op**（TMA tile / 合并后 burst） |
+| 访问**间隔** | 分三层：kernel 间（CUPTI 精确）、stage 间（时间戳精确）、请求间（到达率/在途窗口建模） |
+| TMA vs LSU | **必须区分**（模式差异最大） |
+| compute/IO 重叠 | 用 `mbarrier` wait / MMA 里程碑**近似**，只需重叠比例与宏观时长 |
+
+### 12.5 payload 模板（升级版：结构化模板 + 统计 + 溯源）
+
+```jsonc
+GEMM_kernel_payload = {
+  "kernel": "grouped_gemm_w13", "layer": 24, "layer_type": "gdn",
+  "duration_ns": 612000,              // 实测 per-kernel 时长（精确）
+  "src": "TMA", "rw": "read", "dtype": "nvfp4",
+  "concurrency": {"tma_outstanding": 4, "active_warps": 8, "arrival": "bursty"},
+  "template": {
+    "prologue": [ {"type":"io","src":"TMA","addr":"56.2GB","size":"1.77MB","offset_ns":0} ],
+    "mainloop": {
+      "n_iters": 8,                   // 实测迭代数，不展开成 N 份
+      "stages": [
+        {"type":"compute_io_overlap","compute_ns":400,
+         "io":  {"src":"TMA","addr":"56.2GB","size":"1.77MB"},
+         "wait_ns":40}                 // mbarrier 里程碑测得的等待/重叠
+      ]
+    },
+    "epilogue": [ {"type":"io","src":"LSU","addr":"81.0GB","size":"64kB"} ]
+  },
+  "stats": {                          // 供 FPGA 重采样 + 校准
+    "req_size_hist": [ /*...*/ ], "run_len_hist": [ /*...*/ ],
+    "bank_load_target": [ /*...*/ ], "rowhit_target": 0.62
+  },
+  "provenance": {"trace":"v5_*", "token_range":"...", "calib_report":"..."}
+}
+```
+
+要点：**mainloop 用 `n_iters`+迭代模板**而非全展开；**顺序**用阶段+`offset_ns`、**间隔**用 `offset_ns/delay`+`arrival/outstanding`、**并发**用 `concurrency`；"有迹可循"靠 **provenance + 校准报告**，而非逐条转储。
+
+### 12.6 L1 采集范围与体积（保守起步）
+
+- **建议首采**：1 个 GDN 层 + 1 个 full-attn 层 + output(lm_head)，5–10 个 decode token；固定 prompt、`temperature=0`、单次运行。
+- **记录改动**：给两通道加 `%globaltimer`（先存 u64 绝对 ns，正确优先；后续可改 u32 相对 ns 省体积）；补 `active_lanes`；新增 kernel 入口/`EXIT` 锚点与 `mbarrier`/`cp.async.bulk`/MMA 里程碑记录。
+- **体积量级**：按每 token ~70M 普通记录估，scoped（2–3 kernel 组 + 少量 token）约 **2–4GB**；全 48 层 × 7 token 约 **20–30GB**；全 48 层 × 全 token（~60）约 **150–200GB**（需先清理旧 trace）。
+
+### 12.7 校准闭环（把"意图"对齐到 HBM 口径）
+
+1. 用 **CUPTI / Nsight Compute** 取每 kernel 的**真实 HBM 读写字节 + L2 命中率**，与 trace 推得的"意图字节"比，得到**按 kernel/类型的缩放与过滤系数**；
+2. **TMA 流式权重当骨干**（几乎全 miss、最可信），小复用流量用 L2-hit 校准 + 统计重采样；
+3. 把生成激励灌入 bank/row 模型，对 **row-hit / bank 负载 / 带宽 / 延迟** 与真实指标迭代校准，并把误差写进 `calib_report`（溯源）。
+
+> 一句话：**精确到"HBM 口径可校准"的那一层**（L1）；事务化、缓存过滤、HBM 重排属于 FPGA 侧模型职责，不指望更细的指令 trace 来消除。
+
+## 十二、把 trace 转成 host FPGA payload 的方案
+
+目标：把 trace **规整化成"顺序流 + 头"的 payload**，放在 host FPGA 的 512GB DRAM；host FPGA 按序读出记录并翻译成对 HBM FPGA 的请求。**不直接导入源 trace 文件**。
+
+### 1) 总体数据流
+```
+trace.bin + tma.bin + meta + allocator_map
+        │ trace2payload.py（离线转换）
+        ▼
+payload（host DRAM：Header + 顺序记录流）
+        │ host FPGA DMA 顺序读
+        ▼
+host FPGA 请求生成器：每条记录 → {读/写, addr, bytes, burst} → HBM FPGA
+```
+
+### 2) 统一 payload 记录格式（建议 32B 定长，硬件友好）
+把 32B(LD/ST) 与 40B(TMA) 统一成一种记录（HBM 模型只需"哪、多少字节、读/写"）：
+```c
+struct payload_req {   // 32 bytes
+  uint8  type;    // 0=LD/ST, 1=TMA
+  uint8  rw;      // 0=读(HBM->NPU / NAND->HBM), 1=写
+  uint8  layer;   // 相位: 0-47 / 100 / 200
+  uint8  flags;
+  uint32 bytes;   // 本次搬运字节
+  uint32 nelem;   // TMA 元素数(regular=0)
+  uint64 addr;    // 起始地址(VA，或减去 addr_base)
+  uint32 grid;    // kernel 顺序 id（便于对齐/调试）
+  uint32 seq;     // 序号
+}; // 28B + pad = 32B
+```
+Header（几 KB）：magic/version、记录条数、`addr_base`、地址范围、token/prompt 标识、元素字典等。
+
+### 3) 转换规则
+- **rw**：regular 按 opcode（LD/STG）判定；TMA 用 `is_write`。
+- **bytes**：regular=`size`；TMA=`nelem × 元素字节`（用 allocator dtype），不用 `span`（span 是地址跨度，带 stride 会高估）。
+- **addr**：直接用 VA（或统一减 `addr_base` 缩位宽）；VA/PA 说明见 §六。
+- **顺序（近似保序）**：以 `grid_launch_id`(kernel 启动序)为主序，同一 kernel 内 regular/TMA 各自文件顺序做 k-路归并；无时间戳，仅"kernel 序 + 通道内序"的近似。
+
+### 4) host FPGA 侧如何使用
+1. DMA 从 DRAM 按 32B 流式读记录（可多队列/双缓冲）。
+2. 请求生成器：`LD/ST` → 发 `{rw,addr,bytes}`；`TMA` → 发一次"从 addr 起搬运 bytes 的突发"。
+3. 可选按带宽/`grid` 顺序节流；512GB 可分段存多个 payload（按 prompt/token 建目录切换）。
+
+### 5) 定量（单 token）
+- regular ≈ 70.9M 条，TMA ≈ 0.5M 条 → 统一 32B 共 ≈ **71.4M 条**。
+- payload ≈ **71.4M × 32B ≈ 2.29 GB**（+header）。
+- 512GB DRAM：单 token 仅 0.45%；可放 ~223 个 token；**整段 57 token ≈130GB 也放得下（~25%）**。
+
+### 6) 关键注意（真实 vs 近似）
+1. **regular 是"每 warp 一条、首 lane 地址"的采样**：非逐线程/完整地址；`size` 为单 lane 字节。近似用法：一条记录发一次 `{addr,size}`；更真实：按活跃 lane 数展开成 coalesced 段（需补 lane mask 或按 32 近似）。
+2. **TMA 用 `nelem×itemsize` 当 bytes**，不用 span。
+3. **VA vs PA**：payload 存 VA；HBM 若只做地址→bank/row 统计，用 VA 作逻辑地址即可；要真实 PA 需页表映射。
+4. **顺序近似、无 cycle 时序**；精确时序需补时间戳或换采集方式。
+5. **trace 是请求流，不是 HBM 实际字节**；命中/冲突由 HBM FPGA 的 cache 模型决定。
+
+### 7) 下一步
+1. 写 `trace2payload.py`：选 token（regular 200→100、TMA 47→0 切分）→ 解码两通道为统一 32B → 按 `grid` k-路归并为单顺序流 → 写 `payload.bin`(Header+records) 并打印统计。
+2. 先做**单 token**（≈2.29GB）验证，再扩到 19 token（≈43.5GB）或全 57（≈130GB）。
+3. 给出 host FPGA 侧 reader/生成器规格：32B 解析、DMA 流、对 HBM FPGA 的 `{rw,addr,bytes,burst}` 时序。
