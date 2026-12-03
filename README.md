@@ -370,3 +370,72 @@ Header（几 KB）：magic/version、记录条数、`addr_base`、地址范围�
 1. 写 `trace2payload.py`：选 token（regular 200→100、TMA 47→0 切分）→ 解码两通道为统一 32B → 按 `grid` k-路归并为单顺序流 → 写 `payload.bin`(Header+records) 并打印统计。
 2. 先做**单 token**（≈2.29GB）验证，再扩到 19 token（≈43.5GB）或全 57（≈130GB）。
 3. 给出 host FPGA 侧 reader/生成器规格：32B 解析、DMA 流、对 HBM FPGA 的 `{rw,addr,bytes,burst}` 时序。
+
+## 十三、payload 整条链路详细拆解（Header → 存入 DRAM → DMA 读出 → 请求生成）
+
+### 13.1 Header（几 KB）的作用
+Header 是 payload 的"文件头/目录/说明书"，放在 payload 区起始固定位置，上电先读：
+- `magic + version`：格式与兼容性；
+- `record_size(=32)`、`n_records`：记录大小与总条数（DMA 据此知道**何时停**）；
+- `addr_base / addr_min / addr_max`：地址基准与范围（还原/校验地址）；
+- `token / prompt 标识`：该 payload 属于哪个 token/prompt；
+- 元素尺寸字典（可选）：TMA 的 `nelem→bytes` 换算；
+- `flags`：如"regular 首 lane 采样""大小端""是否多段"；
+- segment 目录（可选）：一段 DRAM 内放多段 payload 时，存每段 `{base,count}`；
+- checksum（可选）：完整性校验。
+
+### 13.2 32B payload 如何存进 FPGA DRAM
+DRAM 掉电易失，加载路径三选一：
+1. **主机 PC 经 PCIe 写入**（最常见）：PC 用 **XDMA/QDMA** IP，把 `payload.bin` 经 PCIe→AXI→内存控制器→DRAM，写到固定基址 `B`；
+2. **SoC FPGA 板载 CPU** 直接 `memcpy` 到 DRAM 物理地址；
+3. **Flash/eMMC 持久化**，上电再拷到 DRAM。
+
+布局：
+```
+DRAM 基址 B:
+  [ Header (4KB, 32/64B 对齐) ]
+  [ Records[0..N-1]，每条 32B，按 DRAM burst(256/512B) 成组对齐 ]
+  [ (可选) 第二段 payload ... ]
+```
+记录 32B 对齐、并按 256/512B 成组便于 DRAM 突发读；多 token 用 Header 的 segment 目录分基址。
+
+### 13.3 DMA 读出：官方 IP 还是自定义
+- **主机→DRAM 加载**：用官方 IP 最省事（XDMA/QDMA、AXI DMA/MCDMA）。
+- **DRAM→请求生成器（回放读）**：可用 **AXI Datamover / AXI MCDMA / AXI4 读 Master + MIG**；也常**自定义 AXI 读引擎**（因需按 32B 记录框、特定速率/背压）。
+- 推荐：PCIe/DRAM 控制器用官方 IP；payload 读取器用 AXI Datamover 或自定义 AXI 读 master + **双缓冲/多队列 FIFO**（多 outstanding 突发隐藏 DRAM 延迟）。
+- 注意：**逻辑上"按 32B 流式读"，物理上 DRAM 一次突发读 256/512B**（一批 8/16 条），片上再拆成 32B。
+
+### 13.4 请求生成器：怎么用 32B、发出什么请求
+解析每条 32B：
+```c
+payload_req: type(1) rw(1) layer(1) flags(1) bytes(4) nelem(4) addr(8) grid(4) seq(4)
+```
+- `type=LD/ST` → 发 `{op=rd/wr, addr, bytes}`；
+- `type=TMA` → 发"从 addr 起搬运 bytes 的突发"（bytes=nelem×itemsize）。
+
+发给 HBM FPGA 的请求格式二选一：
+1. **简单命令 FIFO / AXI-Stream**（推荐）：`{valid, ready, op(读/写), addr[64], bytes[32], tag[16]}`；HBM FPGA 自己算 `(channel,bank,row,col)` 与时序/缓存。
+2. **AXI4 Master**：读 `AR{araddr,arlen,arsize,arburst}`；写 `AW+W+B`；一条记录可能拆多个 burst。
+
+流控：HBM FPGA 用 **credit/ready 反压**；生成器据此限速（可按目标带宽节流）。记录带 `tag/seq` 跟踪完成。顺序：**payload 记录顺序 = 请求顺序**；一条 TMA 的多个 burst 要连续发出/同 tag。
+
+### 13.5 端到端流程
+```
+① 离线：trace.bin/tma.bin → trace2payload.py → payload.bin (Header + N×32B)
+② 加载：PC ─(PCIe/XDMA)→ 内存控制器 → host FPGA DRAM 基址 B
+③ 初始化：读 Header(B) → n_records、addr_base、segment 目录 → 配置生成器
+④ 运行：DMA 以 AXI 突发读入一批(如 512B=16条) → 双缓冲 FIFO
+⑤ 生成器逐条解析 → LD/ST:{rd/wr,addr,bytes}；TMA:{rd/wr,addr,bytes}突发
+        → 命令 FIFO/AXI 发 HBM FPGA（tag/credit 流控，可选节流）
+⑥ HBM FPGA 算 bank/row/col、模拟 cache/行缓冲/时序、返回完成/credit
+⑦ 计数到 n_records → 本段结束；切下一段（多 token）
+⑧ 统计：带宽/延迟/命中/冲突，与 trace 目标对比
+```
+
+### 13.6 易踩的点
+1. **DRAM 读带宽要够**：单 token payload≈2.29GB，若"实时"回放(≈52ms) → host DRAM 读取≈44GB/s；更快回放需更多通道/更宽位宽。
+2. **对齐**：32B 记录、DRAM burst 256/512B 对齐；跨 burst 记录需 FIFO 重组。
+3. **VA/PA**：payload 存 VA；HBM FPGA 做 bank/row 统计可用 VA 作逻辑地址；要真实物理布局需页表映射。
+4. **regular 是首 lane 采样**：一条 warp 记录只含首 lane 地址；更真实可按活跃 lane 数展开为 coalesced 段。
+5. **TMA 用 bytes=nelem×itemsize**，不用 span。
+6. **必须有流控**：HBM FPGA 处理慢要反压，否则 FIFO 溢出/丢请求 → 仿真不准。
